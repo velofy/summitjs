@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { evaluateExpression, evaluateAction, type RootEnv } from "../src/evaluator/index.js";
+import { MAX_AST_CACHE, astCacheSize } from "../src/evaluator/parser.js";
 
 function env(data: Record<string, unknown> = {}): RootEnv & { data: Record<string, unknown> } {
   return {
@@ -239,5 +240,65 @@ describe("CSP safety", () => {
     } finally {
       globalThis.Function = OriginalFunction;
     }
+  });
+});
+
+describe("evaluator regressions", () => {
+  it("evaluates LHS target only once in UpdateExpression and compound AssignmentExpression", () => {
+    const e1 = env({ arr: [10, 20, 30], i: 0 });
+    expect(evaluateExpression("arr[i++]++", e1)).toBe(10);
+    expect(e1.data.i).toBe(1);
+    expect(e1.data.arr).toEqual([11, 20, 30]);
+
+    let calls = 0;
+    const target = { count: 5 };
+    const e2 = env({
+      getObj: () => {
+        calls++;
+        return target;
+      },
+    });
+    expect(evaluateExpression("getObj().count += 3", e2)).toBe(8);
+    expect(calls).toBe(1);
+    expect(target.count).toBe(8);
+
+    calls = 0;
+    expect(evaluateExpression("getObj().count &&= 99", e2)).toBe(99);
+    expect(calls).toBe(1);
+    expect(target.count).toBe(99);
+  });
+
+  it("preserves thisVal in bindPattern default params and destructuring", () => {
+    const obj = ev("{ prefix: 'Hello', greet(p = this.prefix) { return p + '!' } }") as {
+      prefix: string;
+      greet: (p?: string) => string;
+    };
+    expect(obj.greet()).toBe("Hello!");
+    expect(obj.greet("Hi")).toBe("Hi!");
+
+    expect(ev("((x = this.val) => x)()", {}, { val: 42 })).toBe(42);
+
+    const e = env({ src: { a: undefined }, out: "" });
+    evaluateAction("const { [this.key]: v = this.fallback } = src; out = v", e, {
+      key: "a",
+      fallback: "ok",
+    });
+    expect(e.data.out).toBe("ok");
+  });
+
+  it("handles braces inside quotes and nested templates in template literals", () => {
+    expect(ev('`${"}"}`')).toBe("}");
+    expect(ev('`${\'{\' + "}"}`')).toBe("{}");
+    expect(ev('`${"\\"}"}`')).toBe('"}');
+    expect(ev("`${ { a: 1 }.a }`")).toBe("1");
+    expect(ev('`a ${ { x: `b ${"}"}` }.x } c`')).toBe("a b } c");
+    expect(ev("`escaped \\${notExpr}`")).toBe("escaped ${notExpr}");
+  });
+
+  it("bounds the AST cache with LRU eviction", () => {
+    for (let i = 0; i < MAX_AST_CACHE + 250; i++) {
+      expect(ev(`1 + ${i}`)).toBe(1 + i);
+    }
+    expect(astCacheSize()).toBeLessThanOrEqual(MAX_AST_CACHE);
   });
 });

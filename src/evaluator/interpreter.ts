@@ -171,7 +171,7 @@ export class Interpreter {
       case "VariableDeclaration":
         for (const decl of node.declarations) {
           const value = decl.init ? this.evalExpr(decl.init, scope, thisVal) : undefined;
-          this.bindPattern(decl.id, value, scope, node.kind === "const");
+          this.bindPattern(decl.id, value, scope, node.kind === "const", thisVal);
         }
         return;
       case "WhileStatement":
@@ -190,7 +190,7 @@ export class Interpreter {
         for (const item of iterable ?? []) {
           const loopScope = new LexicalScope(scope);
           if (node.left.type === "VariableDeclaration") {
-            this.bindPattern(node.left.declarations[0]!.id, item, loopScope, node.left.kind === "const");
+            this.bindPattern(node.left.declarations[0]!.id, item, loopScope, node.left.kind === "const", thisVal);
           } else {
             this.assignPattern(node.left as Pattern, item, loopScope, thisVal);
           }
@@ -284,9 +284,10 @@ export class Interpreter {
         return undefined;
       }
       case "UpdateExpression": {
-        const old = Number(this.evalTarget(node.argument, scope, thisVal));
+        const ref = this.resolveRef(node.argument, scope, thisVal);
+        const old = Number(ref.get());
         const next = node.operator === "++" ? old + 1 : old - 1;
-        this.assign(node.argument, next, scope, thisVal);
+        ref.set(next);
         return node.prefix ? next : old;
       }
       case "BinaryExpression":
@@ -448,14 +449,15 @@ export class Interpreter {
     scope: LexicalScope,
     thisVal: unknown,
   ): unknown {
+    const ref = this.resolveRef(node.left, scope, thisVal);
     const op = node.operator;
     if (op === "=") {
       const value = this.evalExpr(node.right, scope, thisVal);
-      this.assign(node.left, value, scope, thisVal);
+      ref.set(value);
       return value;
     }
-    // Compound assignment.
-    const current = this.evalTarget(node.left, scope, thisVal);
+    // Compound assignment: LHS reference was resolved once above.
+    const current = ref.get();
     let value: unknown;
     if (op === "&&=") {
       if (!current) return current;
@@ -470,28 +472,40 @@ export class Interpreter {
       const rhs = this.evalExpr(node.right, scope, thisVal);
       value = this.evalBinary(op.slice(0, -1), current, rhs);
     }
-    this.assign(node.left, value, scope, thisVal);
+    ref.set(value);
     return value;
   }
 
-  /** Read the current value of an assignment target (for compound ops). */
-  private evalTarget(node: Expression, scope: LexicalScope, thisVal: unknown): unknown {
-    return this.evalExpr(node, scope, thisVal);
-  }
-
-  private assign(target: Expression, value: unknown, scope: LexicalScope, thisVal: unknown): void {
+  /**
+   * Resolve an assignment/update target once so member object and computed key
+   * expressions are never evaluated twice in compound or update operations.
+   */
+  private resolveRef(
+    target: Expression,
+    scope: LexicalScope,
+    thisVal: unknown,
+  ): { get: () => unknown; set: (value: unknown) => void } {
     if (target.type === "Identifier") {
-      if (!scope.set(target.name, value)) this.root.set(target.name, value);
-      return;
+      const name = target.name;
+      return {
+        get: () => this.resolve(name, scope),
+        set: (value: unknown) => {
+          if (!scope.set(name, value)) this.root.set(name, value);
+        },
+      };
     }
     if (target.type === "MemberExpression") {
       const obj = this.evalExpr(target.object, scope, thisVal);
-      if (obj == null) throw new TypeError("Cannot assign to a property of null or undefined");
       const key = target.computed
         ? (this.evalExpr(target.property, scope, thisVal) as PropertyKey)
         : (target.property as { name: string }).name;
-      (obj as Record<PropertyKey, unknown>)[key] = value;
-      return;
+      return {
+        get: () => memberGet(obj, key),
+        set: (value: unknown) => {
+          if (obj == null) throw new TypeError("Cannot assign to a property of null or undefined");
+          (obj as Record<PropertyKey, unknown>)[key] = value;
+        },
+      };
     }
     throw new TypeError("Invalid assignment target");
   }
@@ -514,8 +528,8 @@ export class Interpreter {
     const self = this;
     return function (this: unknown, ...args: unknown[]): unknown {
       const fnScope = new LexicalScope(definingScope);
-      self.bindParams(node.params, args, fnScope);
       const usedThis = dynamicThis ? this : lexicalThis;
+      self.bindParams(node.params, args, fnScope, usedThis);
       if (node.expression) {
         return self.evalExpr(node.body as Expression, fnScope, usedThis);
       }
@@ -529,37 +543,49 @@ export class Interpreter {
     };
   }
 
-  private bindParams(params: Pattern[], args: unknown[], scope: LexicalScope): void {
+  private bindParams(params: Pattern[], args: unknown[], scope: LexicalScope, thisVal: unknown): void {
     for (let i = 0; i < params.length; i++) {
       const p = params[i]!;
       if (p.type === "RestElement") {
-        this.bindPattern(p.argument, args.slice(i), scope, false);
+        this.bindPattern(p.argument, args.slice(i), scope, false, thisVal);
         break;
       }
-      this.bindPattern(p, args[i], scope, false);
+      this.bindPattern(p, args[i], scope, false, thisVal);
     }
   }
 
-  private bindPattern(pattern: Pattern, value: unknown, scope: LexicalScope, constant: boolean): void {
+  private bindPattern(
+    pattern: Pattern,
+    value: unknown,
+    scope: LexicalScope,
+    constant: boolean,
+    thisVal: unknown,
+  ): void {
     switch (pattern.type) {
       case "Identifier":
         scope.declare(pattern.name, value, constant);
         return;
       case "AssignmentPattern":
-        this.bindPattern(pattern.left, value === undefined ? this.evalExpr(pattern.right, scope, undefined) : value, scope, constant);
+        this.bindPattern(
+          pattern.left,
+          value === undefined ? this.evalExpr(pattern.right, scope, thisVal) : value,
+          scope,
+          constant,
+          thisVal,
+        );
         return;
       case "RestElement":
-        this.bindPattern(pattern.argument, value, scope, constant);
+        this.bindPattern(pattern.argument, value, scope, constant, thisVal);
         return;
       case "ObjectPattern": {
         const obj = (value ?? {}) as Record<string, unknown>;
         const used = new Set<string>();
         for (const prop of pattern.properties) {
           const key = prop.computed
-            ? String(this.evalExpr(prop.key, scope, undefined))
+            ? String(this.evalExpr(prop.key, scope, thisVal))
             : (prop.key as { value: string }).value;
           used.add(key);
-          this.bindPattern(prop.value, obj[key], scope, constant);
+          this.bindPattern(prop.value, obj[key], scope, constant, thisVal);
         }
         if (pattern.rest) {
           const rest: Record<string, unknown> = {};
@@ -572,9 +598,9 @@ export class Interpreter {
         const arr = (value ?? []) as unknown[];
         for (let i = 0; i < pattern.elements.length; i++) {
           const el = pattern.elements[i];
-          if (el) this.bindPattern(el, arr[i], scope, constant);
+          if (el) this.bindPattern(el, arr[i], scope, constant, thisVal);
         }
-        if (pattern.rest) this.bindPattern(pattern.rest, arr.slice(pattern.elements.length), scope, constant);
+        if (pattern.rest) this.bindPattern(pattern.rest, arr.slice(pattern.elements.length), scope, constant, thisVal);
         return;
       }
     }
@@ -587,8 +613,7 @@ export class Interpreter {
       return;
     }
     // Fall back to declaring for destructuring targets.
-    this.bindPattern(pattern, value, scope, false);
-    void thisVal;
+    this.bindPattern(pattern, value, scope, false, thisVal);
   }
 }
 

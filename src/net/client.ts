@@ -77,9 +77,14 @@ export function createClient(defaults: NetClientOptions = {}): NetClient {
     const timer = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
     // Chain an external signal onto our controller so both timeout and the
     // caller's own cancellation abort the same request.
+    let onAbort: (() => void) | undefined;
     if (req.signal) {
-      if (req.signal.aborted) controller.abort();
-      else req.signal.addEventListener("abort", () => controller.abort(), { once: true });
+      if (req.signal.aborted) {
+        controller.abort();
+      } else {
+        onAbort = () => controller.abort();
+        req.signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
 
     const method = (req.method ?? "GET").toUpperCase();
@@ -89,10 +94,14 @@ export function createClient(defaults: NetClientOptions = {}): NetClient {
 
     let init: NetInit = { url, method, headers, signal: controller.signal };
     if (req.body !== undefined && method !== "GET" && method !== "HEAD") {
-      if (!hasHeader(headers, "content-type") && typeof req.body !== "string") {
-        headers["content-type"] = "application/json";
+      if (isRawBody(req.body)) {
+        init.body = req.body;
+      } else {
+        if (!hasHeader(headers, "content-type")) {
+          headers["content-type"] = "application/json";
+        }
+        init.body = JSON.stringify(req.body);
       }
-      init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
     }
 
     const patched = defaults.beforeRequest?.(init);
@@ -119,6 +128,7 @@ export function createClient(defaults: NetClientOptions = {}): NetClient {
       throw e;
     } finally {
       if (timer) clearTimeout(timer);
+      if (onAbort && req.signal) req.signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -158,6 +168,16 @@ async function readBody(res: Response): Promise<unknown> {
     }
   }
   return text;
+}
+
+function isRawBody(body: unknown): body is BodyInit {
+  if (typeof body === "string") return true;
+  if (typeof FormData !== "undefined" && body instanceof FormData) return true;
+  if (typeof Blob !== "undefined" && body instanceof Blob) return true;
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return true;
+  if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) return true;
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) return true;
+  return false;
 }
 
 function hasHeader(headers: Record<string, string>, name: string): boolean {

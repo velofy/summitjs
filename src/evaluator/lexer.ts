@@ -172,12 +172,12 @@ export function tokenize(input: string): Token[] {
     }
 
     // Template literals. Captured raw between backticks; parsed later. Nested
-    // `${ ... }` is tracked by brace depth so inner objects do not end it early.
+    // `${ ... }` expressions are scanned quote- and template-aware so braces
+    // inside strings, objects, or nested templates do not end them early.
     if (ch === "`") {
       const start = i;
       i++;
       let raw = "";
-      let depth = 0;
       while (i < n) {
         const c = input[i]!;
         if (c === "\\") {
@@ -185,17 +185,12 @@ export function tokenize(input: string): Token[] {
           i += 2;
           continue;
         }
-        if (c === "`" && depth === 0) break;
+        if (c === "`") break;
         if (c === "$" && input[i + 1] === "{") {
-          depth++;
-          raw += "${";
-          i += 2;
-          continue;
-        }
-        if (c === "}" && depth > 0) {
-          depth--;
-          raw += "}";
-          i++;
+          const end = scanTemplateExprEnd(input, i + 2);
+          if (end === -1) throw new LexError(`Unterminated template literal: ${input}`);
+          raw += input.slice(i, end + 1);
+          i = end + 1;
           continue;
         }
         raw += c;
@@ -268,7 +263,62 @@ export function tokenize(input: string): Token[] {
   return tokens;
 }
 
-function readEscape(input: string, at: number): string {
+/**
+ * Scan from the first character inside a `${ ... }` template interpolation
+ * until its matching `}`, ignoring braces inside string literals and nested
+ * template literals. Returns the index of the closing `}`, or -1 if missing.
+ */
+export function scanTemplateExprEnd(input: string, start: number): number {
+  let i = start;
+  const n = input.length;
+  let depth = 1;
+  while (i < n) {
+    const c = input[i]!;
+    if (c === '"' || c === "'") {
+      const quote = c;
+      i++;
+      while (i < n && input[i] !== quote) {
+        if (input[i] === "\\") i += 2;
+        else i++;
+      }
+      if (i >= n) return -1;
+      i++;
+      continue;
+    }
+    if (c === "`") {
+      i++;
+      while (i < n) {
+        const tc = input[i]!;
+        if (tc === "\\") {
+          i += 2;
+          continue;
+        }
+        if (tc === "`") {
+          i++;
+          break;
+        }
+        if (tc === "$" && input[i + 1] === "{") {
+          const end = scanTemplateExprEnd(input, i + 2);
+          if (end === -1) return -1;
+          i = end + 1;
+          continue;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c === "{") {
+      depth++;
+    } else if (c === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+export function readEscape(input: string, at: number): string {
   const next = input[at + 1];
   switch (next) {
     case "n":

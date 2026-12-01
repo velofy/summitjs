@@ -23,7 +23,7 @@ import type {
   Statement,
   VariableDeclaration,
 } from "./ast.js";
-import { type Token, tokenize } from "./lexer.js";
+import { type Token, readEscape, scanTemplateExprEnd, tokenize } from "./lexer.js";
 
 export class ParseError extends Error {}
 
@@ -756,23 +756,16 @@ class Parser {
     let current = "";
     let i = 0;
     while (i < raw.length) {
-      if (raw[i] === "$" && raw[i + 1] === "{") {
+      if (raw[i] === "\\") {
+        current += readEscape(raw, i);
+        i += 2;
+      } else if (raw[i] === "$" && raw[i + 1] === "{") {
         quasis.push(current);
         current = "";
-        i += 2;
-        let depth = 1;
-        let src = "";
-        while (i < raw.length && depth > 0) {
-          const c = raw[i]!;
-          if (c === "{") depth++;
-          else if (c === "}") {
-            depth--;
-            if (depth === 0) break;
-          }
-          src += c;
-          i++;
-        }
-        i++; // skip closing }
+        const end = scanTemplateExprEnd(raw, i + 2);
+        if (end === -1) throw new ParseError("Unterminated template expression");
+        const src = raw.slice(i + 2, end);
+        i = end + 1;
         const stmt = parse(src, "expression").body[0];
         expressions.push(stmt && stmt.type === "ExpressionStatement" ? stmt.expression : { type: "UndefinedLiteral" });
       } else {
@@ -785,15 +778,29 @@ class Parser {
   }
 }
 
+export const MAX_AST_CACHE = 1000;
 const cache = new Map<string, Program>();
 
-/** Parse a source string into a Program AST. Cached by (mode, source). */
+/** Parse a source string into a Program AST. Cached by (mode, source) with LRU eviction. */
 export function parse(source: string, mode: ParseMode): Program {
-  const key = mode + " " + source;
+  const key = mode + "\0" + source;
   const cached = cache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached;
+  }
   const parser = new Parser(source);
   const program = mode === "expression" ? parser.parseExpressionProgram() : parser.parseProgram();
+  if (cache.size >= MAX_AST_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
   cache.set(key, program);
   return program;
+}
+
+/** Current AST cache size (used by tests and diagnostics). */
+export function astCacheSize(): number {
+  return cache.size;
 }

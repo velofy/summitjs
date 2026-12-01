@@ -13,11 +13,11 @@
  */
 
 import type { DirectiveHandler } from "../types.js";
-import { reactive } from "../reactivity/index.js";
+import { domEffect, reactive } from "../reactivity/index.js";
 import { makeEnv } from "../scope/index.js";
 import { compileExpression } from "../evaluator/index.js";
-import type { Scope } from "../dom.js";
-import { warn } from "../errors.js";
+import { addCleanup, type Scope } from "../dom.js";
+import { warn, warnOnce } from "../errors.js";
 
 interface Block {
   node: Element;
@@ -77,9 +77,33 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
     return;
   }
 
-  const { item: itemName, index: indexName } = parseIterator(meta.expression.replace(FOR_RE, "$1"));
-  const sourceExpr = meta.expression.replace(FOR_RE, "$2");
+  const match = FOR_RE.exec(meta.expression);
+  if (!match) {
+    warn("E403", `invalid s-for expression "${meta.expression}".`, {
+      el,
+      expression: meta.expression,
+      doc: "s-for",
+      hint: 'Expected "item in items" or "(item, index) in items".',
+    });
+    return;
+  }
+
+  const { item: itemName, index: indexName } = parseIterator(match[1]!);
+  const sourceExpr = match[2]!;
   const keyExpr = el.getAttribute(":key") ?? el.getAttribute("s-bind:key");
+
+  // Compile the key expression and hoist the parent environment once instead
+  // of calling makeEnv() / walking scopes per item on every run.
+  const keyEval = keyExpr ? compileExpression(keyExpr) : null;
+  const parentEnv = keyEval ? makeEnv(el) : null;
+  const keyLocals: Record<string, unknown> = {};
+  const keyEnv = parentEnv
+    ? {
+        has: (n: string) => n === itemName || n === indexName || parentEnv.env.has(n),
+        get: (n: string) => (n === itemName || n === indexName ? keyLocals[n] : parentEnv.env.get(n)),
+        set: (n: string, v: unknown) => parentEnv.env.set(n, v),
+      }
+    : null;
 
   const anchor = document.createComment("s-for");
   parent.insertBefore(anchor, el);
@@ -88,20 +112,17 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
   const parentScopes = utils.scopes;
   let blocks = new Map<unknown, Block>();
 
-  // Compile the key expression once instead of re-parsing/re-interpreting it per
-  // item on every run.
-  const keyEval = keyExpr ? compileExpression(keyExpr) : null;
-
   const keyFor = (it: Item): unknown => {
-    if (!keyEval) return it.objectKey ?? it.index;
-    // A plain (non-reactive) scope is enough to read the key; the reactive
-    // Proxy is only paid for when a block is actually created.
-    const data: Record<string, unknown> = { [itemName]: it.value };
-    if (indexName) data[indexName] = it.objectKey ?? it.index;
+    if (!keyEval || !keyEnv) return it.objectKey ?? it.index;
+    keyLocals[itemName] = it.value;
+    if (indexName) keyLocals[indexName] = it.objectKey ?? it.index;
     try {
-      return keyEval(makeEnv(el, data).env);
+      return keyEval(keyEnv, parentEnv!.thisVal);
     } catch {
       return it.index;
+    } finally {
+      keyLocals[itemName] = undefined;
+      if (indexName) keyLocals[indexName] = undefined;
     }
   };
 
@@ -119,14 +140,26 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
     blocks.clear();
   };
 
-  utils.effect(() => {
+  const dispose = domEffect(() => {
+    const host = anchor.parentNode;
+    if (!host) return;
     const items = normalize(utils.evaluate(sourceExpr));
     const next = new Map<unknown, Block>();
     const orderedKeys: unknown[] = [];
 
     for (const it of items) {
-      // Reuse an existing block for this key when possible.
-      const key = keyFor(it);
+      // Reuse an existing block for this key when possible. Disambiguate
+      // duplicate keys so an earlier mounted block is never overwritten/leaked.
+      let key = keyFor(it);
+      if (next.has(key)) {
+        warnOnce(`for-dup:${String(key)}`, "E404", `duplicate s-for :key "${String(key)}".`, {
+          el,
+          expression: keyExpr ?? undefined,
+          doc: "s-for",
+          hint: "Every item in an s-for list must have a unique :key.",
+        });
+        key = Symbol();
+      }
       orderedKeys.push(key);
 
       const existing = blocks.get(key);
@@ -142,7 +175,7 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
         // Attach before initializing so directives that resolve the component
         // root by walking the DOM (e.g. s-ref into $refs) find it. The ordering
         // pass below still puts every node in its final position.
-        parent.insertBefore(node, anchor);
+        host.insertBefore(node, anchor);
         utils.initTree(node, [...parentScopes, scope]);
         next.set(key, { node, scope });
       }
@@ -162,7 +195,7 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
     for (let i = orderedKeys.length - 1; i >= 0; i--) {
       const node = next.get(orderedKeys[i])!.node;
       if (node.nextSibling !== expected) {
-        parent.insertBefore(node, expected);
+        host.insertBefore(node, expected);
       }
       expected = node;
     }
@@ -170,5 +203,6 @@ export const sFor: DirectiveHandler = (el, meta, utils) => {
     blocks = next;
   });
 
-  utils.cleanup(clear);
+  addCleanup(anchor, dispose);
+  addCleanup(anchor, clear);
 };

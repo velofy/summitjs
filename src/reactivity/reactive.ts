@@ -52,6 +52,10 @@ function shouldWrap(o: unknown): o is object {
   return isObject(o) && (Array.isArray(o) || isPlainObject(o));
 }
 
+function isIntegerKey(key: PropertyKey): boolean {
+  return typeof key === "string" && key !== "NaN" && key[0] !== "-" && String(parseInt(key, 10)) === key;
+}
+
 const handlers: ProxyHandler<Record<PropertyKey, unknown>> = {
   get(target, key, receiver) {
     if (key === RAW) return target;
@@ -66,14 +70,15 @@ const handlers: ProxyHandler<Record<PropertyKey, unknown>> = {
   set(target, key, value, receiver) {
     const raw = isObject(value) ? toRaw(value) : value;
     const isArray = Array.isArray(target);
-    const hadKey = isArray
-      ? Number(key) < target.length
+    const isIndex = isArray && isIntegerKey(key);
+    const hadKey = isIndex
+      ? Number(key) < target.length && Object.prototype.hasOwnProperty.call(target, key)
       : Object.prototype.hasOwnProperty.call(target, key);
     const oldValue = (target as Record<PropertyKey, unknown>)[key as string];
     const result = Reflect.set(target, key, raw, receiver);
 
     if (!hadKey) {
-      // A brand new key: notify iteration watchers (s-for over objects) too.
+      // A brand new key: notify iteration watchers (s-for over objects/arrays) too.
       triggerProp(target, key);
       triggerProp(target, isArray ? "length" : ITERATE_KEY);
     } else if (!Object.is(oldValue, raw)) {
@@ -92,7 +97,7 @@ const handlers: ProxyHandler<Record<PropertyKey, unknown>> = {
     const result = Reflect.deleteProperty(target, key);
     if (had && result) {
       triggerProp(target, key);
-      triggerProp(target, ITERATE_KEY);
+      triggerProp(target, Array.isArray(target) ? "length" : ITERATE_KEY);
     }
     return result;
   },
