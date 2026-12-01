@@ -9,7 +9,7 @@
  */
 
 import type { DirectiveHandler } from "../types.js";
-import { camelCase, kebabCase } from "./shared.js";
+import { camelCase, debounce, durationFor, isDuration, kebabCase, throttle } from "./shared.js";
 import { fail } from "../errors.js";
 
 const SYSTEM = new Set(["shift", "ctrl", "alt", "cmd", "meta"]);
@@ -51,23 +51,6 @@ const KEY_ALIASES: Record<string, string> = {
   backspace: "Backspace",
 };
 
-function isDuration(m: string): boolean {
-  return /^\d+(ms|s)?$/.test(m);
-}
-
-function parseDuration(m: string): number {
-  if (m.endsWith("ms")) return parseInt(m, 10);
-  if (m.endsWith("s")) return parseInt(m, 10) * 1000;
-  return parseInt(m, 10);
-}
-
-function durationFor(mods: string[], name: string): number | null {
-  const i = mods.indexOf(name);
-  if (i === -1) return null;
-  const next = mods[i + 1];
-  return next && isDuration(next) ? parseDuration(next) : 250;
-}
-
 function matchKey(e: KeyboardEvent, mod: string): boolean {
   const key = e.key;
   if (!key) return false;
@@ -83,33 +66,6 @@ function passesSystem(e: Event, mods: string[]): boolean {
   if (mods.includes("alt") && !k.altKey) return false;
   if ((mods.includes("cmd") || mods.includes("meta")) && !k.metaKey) return false;
   return true;
-}
-
-function debounce(fn: (e: Event) => void, ms: number): (e: Event) => void {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  return (e: Event) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(e), ms);
-  };
-}
-
-function throttle(fn: (e: Event) => void, ms: number): (e: Event) => void {
-  let last = 0;
-  let scheduled: ReturnType<typeof setTimeout> | undefined;
-  return (e: Event) => {
-    const now = Date.now();
-    const remaining = ms - (now - last);
-    if (remaining <= 0) {
-      last = now;
-      fn(e);
-    } else if (!scheduled) {
-      scheduled = setTimeout(() => {
-        last = Date.now();
-        scheduled = undefined;
-        fn(e);
-      }, remaining);
-    }
-  };
 }
 
 export const on: DirectiveHandler = (el, meta, utils) => {
@@ -160,9 +116,20 @@ export const on: DirectiveHandler = (el, meta, utils) => {
   const debounceMs = durationFor(mods, "debounce");
   const throttleMs = durationFor(mods, "throttle");
   let handler: (e: Event) => void = invoke;
-  if (debounceMs != null) handler = debounce(invoke, debounceMs);
-  else if (throttleMs != null) handler = throttle(invoke, throttleMs);
+  let cancel: (() => void) | undefined;
+  if (debounceMs != null) {
+    const d = debounce(invoke, debounceMs);
+    handler = d.fn;
+    cancel = d.cancel;
+  } else if (throttleMs != null) {
+    const t = throttle(invoke, throttleMs);
+    handler = t.fn;
+    cancel = t.cancel;
+  }
 
   target.addEventListener(event, handler as EventListener, options);
-  utils.cleanup(() => target.removeEventListener(event, handler as EventListener, options));
+  utils.cleanup(() => {
+    cancel?.();
+    target.removeEventListener(event, handler as EventListener, options);
+  });
 };

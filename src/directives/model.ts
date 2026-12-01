@@ -8,6 +8,7 @@
  */
 
 import type { DirectiveHandler } from "../types.js";
+import { debounce, durationFor, throttle } from "./shared.js";
 
 function coerce(value: string, mods: string[]): unknown {
   if (mods.includes("number")) {
@@ -20,24 +21,6 @@ function coerce(value: string, mods: string[]): unknown {
     return Boolean(value);
   }
   return value;
-}
-
-function debounce(fn: () => void, ms: number): () => void {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  return () => {
-    clearTimeout(t);
-    t = setTimeout(fn, ms);
-  };
-}
-
-function durationFor(mods: string[], name: string): number | null {
-  const i = mods.indexOf(name);
-  if (i === -1) return null;
-  const next = mods[i + 1];
-  if (next && /^\d+(ms|s)?$/.test(next)) {
-    return next.endsWith("s") && !next.endsWith("ms") ? parseInt(next, 10) * 1000 : parseInt(next, 10);
-  }
-  return 250;
 }
 
 export const model: DirectiveHandler = (el, meta, utils) => {
@@ -65,10 +48,12 @@ export const model: DirectiveHandler = (el, meta, utils) => {
     if (type === "checkbox") {
       const current = getValue();
       if (Array.isArray(current)) {
-        const next = new Set(current as unknown[]);
-        if (input.checked) next.add(input.value);
-        else next.delete(input.value);
-        return [...next];
+        const coerced = coerce(input.value, mods);
+        const matches = (item: unknown): boolean => Object.is(item, coerced) || String(item) === input.value;
+        if (input.checked) {
+          return current.some(matches) ? [...current] : [...current, coerced];
+        }
+        return current.filter((item) => !matches(item));
       }
       return input.checked;
     }
@@ -76,7 +61,7 @@ export const model: DirectiveHandler = (el, meta, utils) => {
       return coerce(input.value, mods);
     }
     if (tag === "SELECT" && select.multiple) {
-      return Array.from(select.selectedOptions).map((o) => o.value);
+      return Array.from(select.selectedOptions).map((o) => coerce(o.value, mods));
     }
     return coerce(input.value, mods);
   };
@@ -109,11 +94,24 @@ export const model: DirectiveHandler = (el, meta, utils) => {
   if (mods.includes("blur")) eventName = "blur";
 
   let onEvent = (): void => setValue(readFromElement());
+  let cancel: (() => void) | undefined;
   const debounceMs = durationFor(mods, "debounce");
-  if (debounceMs != null) onEvent = debounce(onEvent, debounceMs);
+  const throttleMs = durationFor(mods, "throttle");
+  if (debounceMs != null) {
+    const d = debounce(onEvent, debounceMs);
+    onEvent = d.fn;
+    cancel = d.cancel;
+  } else if (throttleMs != null) {
+    const t = throttle(onEvent, throttleMs);
+    onEvent = t.fn;
+    cancel = t.cancel;
+  }
 
   el.addEventListener(eventName, onEvent);
-  utils.cleanup(() => el.removeEventListener(eventName, onEvent));
+  utils.cleanup(() => {
+    cancel?.();
+    el.removeEventListener(eventName, onEvent);
+  });
 
   (el as unknown as { _summitModel: { get: () => unknown; set: (v: unknown) => void } })._summitModel = {
     get: getValue,

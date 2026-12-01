@@ -7,7 +7,7 @@
  * callback so effects stop, listeners detach, and component `destroy()` fires.
  */
 
-import { addCleanup, meta, nextMarker, resolveScopes, runCleanups, type Scope } from "../dom.js";
+import { addCleanup, hasMeta, meta, nextMarker, resolveScopes, runCleanups, type Scope } from "../dom.js";
 import { attachMagics, createScope, makeEnv } from "../scope/index.js";
 import { domEffect } from "../reactivity/index.js";
 import { getData, getDirective, directiveNames, DEFAULT_PRIORITY } from "../registry/registry.js";
@@ -224,11 +224,15 @@ export function initTree(el: Element, scopesArg?: Scope[]): void {
   m.marker = nextMarker();
 
   const dirs = collectDirectives(el);
+  const structural = dirs.find((d) => STRUCTURAL.has(d.name));
+  // On a non-<template> element with s-if + s-data, s-if clones the element
+  // (including s-data) when mounted. Defer s-data so it does not run eagerly
+  // when the condition is false or double-init when mounted.
+  const deferData = structural?.name === "if" && el.tagName !== "TEMPLATE";
 
   const dataDir = dirs.find((d) => d.name === "data");
-  if (dataDir) scopes = initData(el, dataDir, scopes);
+  if (dataDir && !deferData) scopes = initData(el, dataDir, scopes);
 
-  const structural = dirs.find((d) => STRUCTURAL.has(d.name));
   if (structural) {
     m.initialized = true;
     runDirective(el, structural, scopes);
@@ -250,8 +254,9 @@ export function initTree(el: Element, scopesArg?: Scope[]): void {
 
 export function destroyTree(el: Element): void {
   runCleanups(el);
-  for (const child of Array.from(el.children)) {
-    destroyTree(child);
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === 1) destroyTree(child as Element);
+    else if (child.nodeType === 8 && hasMeta(child)) runCleanups(child);
   }
   meta(el).initialized = false;
 }

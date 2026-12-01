@@ -185,3 +185,53 @@ describe("DOM integration ($fetch magic)", () => {
     expect(el.querySelector(".count")!.textContent).toBe("2");
   });
 });
+
+describe("client regressions", () => {
+  it("passes native BodyInit types through without JSON.stringify or application/json header", async () => {
+    const seen: RequestInit[] = [];
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+      seen.push(init);
+      return Promise.resolve(res(200, { ok: true }));
+    });
+    const client = createClient();
+
+    const fd = new FormData();
+    fd.append("a", "1");
+    const blob = new Blob(["hello"], { type: "text/plain" });
+    const params = new URLSearchParams({ k: "v" });
+    const buf = new ArrayBuffer(4);
+    const bytes = new Uint8Array([1, 2, 3]);
+
+    for (const body of [fd, blob, params, buf, bytes]) {
+      await client.post("/upload", body);
+    }
+
+    expect(seen).toHaveLength(5);
+    expect(seen[0]!.body).toBe(fd);
+    expect(seen[1]!.body).toBe(blob);
+    expect(seen[2]!.body).toBe(params);
+    expect(seen[3]!.body).toBe(buf);
+    expect(seen[4]!.body).toBe(bytes);
+    for (const init of seen) {
+      expect((init.headers as Record<string, string>)["content-type"]).toBeUndefined();
+    }
+  });
+
+  it("removes external AbortSignal listeners in finally on both success and failure", async () => {
+    const ac = new AbortController();
+    const addSpy = vi.spyOn(ac.signal, "addEventListener");
+    const removeSpy = vi.spyOn(ac.signal, "removeEventListener");
+
+    vi.stubGlobal("fetch", () => Promise.resolve(res(200, { ok: true })));
+    const client = createClient();
+    await client.get("/ok", { signal: ac.signal });
+
+    vi.stubGlobal("fetch", () => Promise.resolve(res(500, { err: true })));
+    await expect(client.get("/fail", { signal: ac.signal })).rejects.toBeInstanceOf(NetError);
+
+    expect(addSpy).toHaveBeenCalledTimes(2);
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+    expect(removeSpy.mock.calls[0]![1]).toBe(addSpy.mock.calls[0]![1]);
+    expect(removeSpy.mock.calls[1]![1]).toBe(addSpy.mock.calls[1]![1]);
+  });
+});

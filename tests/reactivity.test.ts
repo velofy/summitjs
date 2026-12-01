@@ -228,3 +228,46 @@ describe("domEffect + nextTick", () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("reactive array regressions", () => {
+  it("notifies Object.keys() watchers when deleting an array index", () => {
+    const arr = reactive(["a", "b", "c"]);
+    const spy = vi.fn();
+    effect(() => spy(Object.keys(arr)));
+    expect(spy).toHaveBeenLastCalledWith(["0", "1", "2"]);
+
+    delete arr[0];
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(["1", "2"]);
+  });
+
+  it("handles negative index, sparse hole, length no-op, and Symbol keys on arrays", () => {
+    const arr = reactive([1, 2]) as unknown as Record<PropertyKey, unknown> & unknown[];
+    const negSpy = vi.fn();
+    effect(() => negSpy(arr["-1"]));
+    arr["-1"] = "neg";
+    expect(negSpy).toHaveBeenLastCalledWith("neg");
+
+    // Symbol assignment must not throw Number(sym) TypeError.
+    const sym = Symbol("tag");
+    expect(() => {
+      arr[sym] = 123;
+    }).not.toThrow();
+    expect(arr[sym]).toBe(123);
+
+    // Restoring a deleted sparse hole with undefined must trigger watchers.
+    delete arr[0];
+    const holeSpy = vi.fn();
+    effect(() => holeSpy(0 in arr));
+    expect(holeSpy).toHaveBeenLastCalledWith(false);
+    arr[0] = undefined;
+    expect(holeSpy).toHaveBeenLastCalledWith(true);
+
+    // Setting arr.length to its existing value must not spuriously re-trigger.
+    const lenSpy = vi.fn();
+    effect(() => lenSpy(arr.length));
+    expect(lenSpy).toHaveBeenCalledTimes(1);
+    arr.length = arr.length;
+    expect(lenSpy).toHaveBeenCalledTimes(1);
+  });
+});

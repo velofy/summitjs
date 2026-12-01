@@ -9,7 +9,7 @@
  * node is treated as a move rather than a teardown.
  */
 
-import { meta } from "../dom.js";
+import { hasMeta, meta, runCleanups } from "../dom.js";
 import { destroyTree, initTree } from "./tree.js";
 
 let observer: MutationObserver | null = null;
@@ -26,13 +26,13 @@ export function stopObserver(): void {
 }
 
 function handleMutations(records: MutationRecord[]): void {
-  const removed: Element[] = [];
+  const removed: Node[] = [];
   const added: Element[] = [];
 
   for (const rec of records) {
     if (rec.type !== "childList") continue;
     rec.removedNodes.forEach((n) => {
-      if (n.nodeType === 1) removed.push(n as Element);
+      if (n.nodeType === 1 || (n.nodeType === 8 && hasMeta(n))) removed.push(n);
     });
     rec.addedNodes.forEach((n) => {
       if (n.nodeType === 1) added.push(n as Element);
@@ -40,8 +40,11 @@ function handleMutations(records: MutationRecord[]): void {
   }
 
   // Tear down nodes that are genuinely gone (a moved node stays connected).
-  for (const el of removed) {
-    if (!el.isConnected) destroyTree(el);
+  for (const node of removed) {
+    if (!node.isConnected) {
+      if (node.nodeType === 1) destroyTree(node as Element);
+      else runCleanups(node);
+    }
   }
 
   // Initialize freshly added, not-yet-initialized nodes.

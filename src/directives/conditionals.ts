@@ -9,13 +9,12 @@
  */
 
 import type { DirectiveHandler } from "../types.js";
+import { addCleanup } from "../dom.js";
+import { domEffect } from "../reactivity/index.js";
 
 export const sIf: DirectiveHandler = (el, meta, utils) => {
   const parent = el.parentNode;
   if (!parent) return;
-
-  const anchor = document.createComment("s-if");
-  parent.insertBefore(anchor, el);
 
   let blueprints: Element[];
   if (el.tagName === "TEMPLATE") {
@@ -27,8 +26,14 @@ export const sIf: DirectiveHandler = (el, meta, utils) => {
     clone.removeAttribute(meta.raw);
     blueprints = [clone];
   }
+  if (!blueprints.length) {
+    el.remove();
+    return;
+  }
+
+  const anchor = document.createComment("s-if");
+  parent.insertBefore(anchor, el);
   el.remove();
-  if (!blueprints.length) return;
 
   const scopes = utils.scopes;
   let current: Element[] = [];
@@ -41,7 +46,11 @@ export const sIf: DirectiveHandler = (el, meta, utils) => {
     current = [];
   };
 
-  utils.effect(() => {
+  // Attach effect & teardown to the comment anchor (which stays in the DOM)
+  // rather than the removed placeholder `el`, so MutationObserver does not
+  // tear down the directive when `el` is removed and ancestor destroyTree()
+  // properly disposes it.
+  const dispose = domEffect(() => {
     const condition = !!utils.evaluate(meta.expression);
     if (condition && !current.length) {
       const nodes = blueprints.map((b) => b.cloneNode(true) as Element);
@@ -55,5 +64,6 @@ export const sIf: DirectiveHandler = (el, meta, utils) => {
     }
   });
 
-  utils.cleanup(remove);
+  addCleanup(anchor, dispose);
+  addCleanup(anchor, remove);
 };

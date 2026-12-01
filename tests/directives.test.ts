@@ -4,6 +4,7 @@ import { join } from "node:path";
 import Summit from "../src/index.js";
 import { docsUrl } from "../src/errors.js";
 import { directiveNames } from "../src/registry/registry.js";
+import { startObserver, stopObserver } from "../src/lifecycle/observer.js";
 
 const DOCS = "https://github.com/velofy/summitjs/blob/main/content/";
 
@@ -358,5 +359,323 @@ describe("$dispatch", () => {
     el.querySelector("button")!.click();
     await tick();
     expect(el.querySelector("h1")!.textContent).toBe("new");
+  });
+});
+
+describe("lifecycle & structural directive regressions", () => {
+  // happy-dom delivers MutationObserver records on a macrotask timer.
+  const flushObserver = () => new Promise((r) => setTimeout(r, 10));
+
+  it("keeps s-if alive under active MutationObserver and disposes on ancestor teardown", async () => {
+    startObserver(document.body);
+    try {
+      const checks = vi.fn();
+      const state = Summit.reactive({
+        show: true,
+        check() {
+          checks();
+          return this.show;
+        },
+      });
+      Summit.data("ifObsState", () => state);
+
+      const wrapper = document.createElement("div");
+      wrapper.innerHTML = `<div s-data="ifObsState"><p s-if="check()">Alive</p></div>`;
+      document.body.appendChild(wrapper);
+      // First flush initializes `wrapper` (and s-if removes placeholder `el`);
+      // second flush processes the `el.remove()` mutation record.
+      await flushObserver();
+      await flushObserver();
+      await tick();
+
+      // Removing placeholder `el` must not tear down the s-if effect or remove <p>.
+      expect(wrapper.querySelector("p")?.textContent).toBe("Alive");
+      expect(wrapper.querySelector("p")?.hasAttribute("s-if")).toBe(false);
+      const runsAfterMount = checks.mock.calls.length;
+
+      state.show = false;
+      await tick();
+      expect(wrapper.querySelector("p")).toBeNull();
+
+      state.show = true;
+      await tick();
+      expect(wrapper.querySelector("p")?.textContent).toBe("Alive");
+
+      // Removing the ancestor tears down the comment anchor cleanup so the effect stops.
+      wrapper.remove();
+      await flushObserver();
+      await tick();
+      const runsAfterRemove = checks.mock.calls.length;
+      expect(runsAfterRemove).toBeGreaterThan(runsAfterMount);
+
+      state.show = false;
+      await tick();
+      expect(checks.mock.calls.length).toBe(runsAfterRemove);
+    } finally {
+      stopObserver();
+    }
+  });
+
+  it("disposes s-if effect on explicit destroyTree(ancestor)", async () => {
+    const checks = vi.fn();
+    const state = Summit.reactive({
+      show: true,
+      check() {
+        checks();
+        return this.show;
+      },
+    });
+    Summit.data("ifDestroyState", () => state);
+
+    const el = mount(`<div s-data="ifDestroyState"><p s-if="check()">Hi</p></div>`);
+    expect(el.querySelector("p")?.textContent).toBe("Hi");
+    const beforeDestroy = checks.mock.calls.length;
+
+    Summit.destroyTree(el);
+    expect(el.querySelector("p")).toBeNull();
+
+    state.show = false;
+    await tick();
+    state.show = true;
+    await tick();
+    expect(checks.mock.calls.length).toBe(beforeDestroy);
+    expect(el.querySelector("p")).toBeNull();
+  });
+
+  it("does not eagerly init or double-init s-data on a non-template s-if element", async () => {
+    let inits = 0;
+    let destroys = 0;
+    Summit.data("childIfData", () => ({
+      n: 7,
+      init() {
+        inits++;
+      },
+      destroy() {
+        destroys++;
+      },
+    }));
+
+    const el = mount(
+      `<div s-data="{ show: false }"><section s-if="show" s-data="childIfData"><span s-text="n"></span></section><button @click="show = !show"></button></div>`,
+    );
+    expect(el.querySelector("section")).toBeNull();
+    expect(inits).toBe(0);
+    expect(destroys).toBe(0);
+
+    el.querySelector("button")!.click();
+    await tick();
+    expect(el.querySelector("span")?.textContent).toBe("7");
+    expect(inits).toBe(1);
+    expect(destroys).toBe(0);
+
+    el.querySelector("button")!.click();
+    await tick();
+    expect(el.querySelector("section")).toBeNull();
+    expect(destroys).toBe(1);
+
+    el.querySelector("button")!.click();
+    await tick();
+    expect(inits).toBe(2);
+  });
+
+  it("keeps s-for alive under active MutationObserver and disposes on ancestor teardown", async () => {
+    startObserver(document.body);
+    try {
+      const reads = vi.fn();
+      const state = Summit.reactive({
+        list: ["a", "b"],
+        getList() {
+          reads();
+          return this.list;
+        },
+      });
+      Summit.data("forObsState", () => state);
+
+      const wrapper = document.createElement("div");
+      wrapper.innerHTML = `<ul s-data="forObsState"><template s-for="x in getList()" :key="x"><li s-text="x"></li></template></ul>`;
+      document.body.appendChild(wrapper);
+      await flushObserver();
+      await flushObserver();
+      await tick();
+
+      expect([...wrapper.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["a", "b"]);
+
+      state.list.push("c");
+      await tick();
+      expect([...wrapper.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["a", "b", "c"]);
+
+      wrapper.remove();
+      await flushObserver();
+      await tick();
+      const countAfterRemove = reads.mock.calls.length;
+
+      state.list.push("d");
+      await tick();
+      expect(reads.mock.calls.length).toBe(countAfterRemove);
+    } finally {
+      stopObserver();
+    }
+  });
+
+  it("s-for duplicate :key does not leak DOM nodes and cleans up cleanly", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const state = Summit.reactive({
+      items: [
+        { id: 1, label: "first" },
+        { id: 1, label: "second" },
+      ],
+    });
+    Summit.data("dupKeyState", () => state);
+
+    const el = mount(
+      `<ul s-data="dupKeyState"><template s-for="item in items" :key="item.id"><li s-text="item.label"></li></template></ul>`,
+    );
+    expect([...el.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["first", "second"]);
+    expect(warnSpy.mock.calls.map((c) => c.join(" ")).join("\n")).toContain("E404");
+    warnSpy.mockRestore();
+
+    state.items = [{ id: 1, label: "first" }];
+    await tick();
+    expect([...el.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["first"]);
+
+    state.items = [];
+    await tick();
+    expect(el.querySelectorAll("li").length).toBe(0);
+  });
+
+  it("s-for warns on invalid syntax missing in/of", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const el = mount(`<ul s-data="{ items: [1, 2] }"><template s-for="items"><li>x</li></template></ul>`);
+    const msg = warnSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+    warnSpy.mockRestore();
+    expect(msg).toContain("E403");
+    expect(el.querySelectorAll("li").length).toBe(0);
+  });
+
+  it("s-for :key evaluates with hoisted parent scope and thisVal", async () => {
+    const el = mount(`
+      <ul s-data="{ prefix: 'k-', items: [{ id: 1, label: 'a' }, { id: 2, label: 'b' }] }">
+        <template s-for="item in items" :key="this.prefix + item.id"><li s-text="item.label"></li></template>
+        <button @click="items.reverse()"></button>
+      </ul>`);
+    const firstNode = el.querySelectorAll("li")[0];
+    el.querySelector("button")!.click();
+    await tick();
+    expect([...el.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["b", "a"]);
+    // Keyed reconciliation reused the exact same DOM node.
+    expect(el.querySelectorAll("li")[1]).toBe(firstNode);
+  });
+});
+
+describe("s-model & s-on timer and checkbox regressions", () => {
+  it("supports s-model.throttle and cancels pending timers on teardown", async () => {
+    vi.useFakeTimers();
+    try {
+      const state = Summit.reactive({ q: "" });
+      Summit.data("throttleModel", () => state);
+      const el = mount(`<div s-data="throttleModel"><input s-model.throttle.100ms="q"></div>`);
+      const input = el.querySelector("input")!;
+
+      input.value = "a";
+      input.dispatchEvent(new Event("input"));
+      expect(state.q).toBe("a"); // leading edge fires immediately
+
+      input.value = "ab";
+      input.dispatchEvent(new Event("input"));
+      input.value = "abc";
+      input.dispatchEvent(new Event("input"));
+      expect(state.q).toBe("a"); // throttled during window
+
+      vi.advanceTimersByTime(100);
+      expect(state.q).toBe("abc"); // trailing edge commits latest value
+
+      // Teardown must cancel pending trailing timer.
+      input.value = "abcd";
+      input.dispatchEvent(new Event("input"));
+      Summit.destroyTree(el);
+      vi.advanceTimersByTime(200);
+      expect(state.q).toBe("abc");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending s-model.debounce timers on teardown", () => {
+    vi.useFakeTimers();
+    try {
+      const state = Summit.reactive({ q: "" });
+      Summit.data("debounceModel", () => state);
+      const el = mount(`<div s-data="debounceModel"><input s-model.debounce.150ms="q"></div>`);
+      const input = el.querySelector("input")!;
+      input.value = "pending";
+      input.dispatchEvent(new Event("input"));
+      Summit.destroyTree(el);
+      vi.advanceTimersByTime(300);
+      expect(state.q).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending s-on .debounce and .throttle timers on teardown", () => {
+    vi.useFakeTimers();
+    try {
+      const debounced = vi.fn();
+      const throttled = vi.fn();
+      Summit.data("timerOn", () => ({ debounced, throttled }));
+      const el = mount(`
+        <div s-data="timerOn">
+          <button class="d" @click.debounce.150ms="debounced()"></button>
+          <button class="t" @click.throttle.150ms="throttled()"></button>
+        </div>`);
+      const btnD = el.querySelector(".d") as HTMLButtonElement;
+      const btnT = el.querySelector(".t") as HTMLButtonElement;
+
+      btnD.click();
+      btnT.click(); // leading call fires immediately
+      btnT.click(); // schedules trailing call
+      expect(debounced).toHaveBeenCalledTimes(0);
+      expect(throttled).toHaveBeenCalledTimes(1);
+
+      Summit.destroyTree(el);
+      vi.advanceTimersByTime(300);
+      expect(debounced).toHaveBeenCalledTimes(0);
+      expect(throttled).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("unchecks numeric checkbox array entries and coerces with .number", async () => {
+    const state = Summit.reactive({ selected: [1, 2] as unknown[], ids: [] as unknown[] });
+    Summit.data("checkboxNums", () => state);
+    const el = mount(`
+      <div s-data="checkboxNums">
+        <input class="c1" type="checkbox" value="1" s-model="selected">
+        <input class="c2" type="checkbox" value="2" s-model="selected">
+        <input class="n1" type="checkbox" value="42" s-model.number="ids">
+      </div>`);
+
+    const c1 = el.querySelector(".c1") as HTMLInputElement;
+    const c2 = el.querySelector(".c2") as HTMLInputElement;
+    const n1 = el.querySelector(".n1") as HTMLInputElement;
+
+    expect(c1.checked).toBe(true);
+    expect(c2.checked).toBe(true);
+
+    c1.checked = false;
+    c1.dispatchEvent(new Event("change"));
+    await tick();
+    expect(state.selected).toEqual([2]);
+
+    n1.checked = true;
+    n1.dispatchEvent(new Event("change"));
+    await tick();
+    expect(state.ids).toEqual([42]);
+
+    n1.checked = false;
+    n1.dispatchEvent(new Event("change"));
+    await tick();
+    expect(state.ids).toEqual([]);
   });
 });

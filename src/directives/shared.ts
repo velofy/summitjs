@@ -93,3 +93,74 @@ export function applyAttribute(el: Element, name: string, value: unknown): void 
     el.setAttribute(name, String(value));
   }
 }
+
+export function isDuration(m: string): boolean {
+  return /^\d+(ms|s)?$/.test(m);
+}
+
+export function durationFor(mods: string[], name: string): number | null {
+  const i = mods.indexOf(name);
+  if (i === -1) return null;
+  const next = mods[i + 1];
+  if (next && isDuration(next)) {
+    return next.endsWith("s") && !next.endsWith("ms") ? parseInt(next, 10) * 1000 : parseInt(next, 10);
+  }
+  return 250;
+}
+
+export interface Scheduled<T extends (...args: never[]) => void> {
+  fn: T;
+  cancel: () => void;
+}
+
+export function debounce<T extends (...args: never[]) => void>(fn: T, ms: number): Scheduled<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  return {
+    fn: ((...args: Parameters<T>) => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        t = undefined;
+        fn(...args);
+      }, ms);
+    }) as T,
+    cancel: () => {
+      clearTimeout(t);
+      t = undefined;
+    },
+  };
+}
+
+export function throttle<T extends (...args: never[]) => void>(fn: T, ms: number): Scheduled<T> {
+  let last = 0;
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  let latestArgs: Parameters<T> | undefined;
+  return {
+    fn: ((...args: Parameters<T>) => {
+      const now = Date.now();
+      const remaining = ms - (now - last);
+      if (remaining <= 0) {
+        clearTimeout(scheduled);
+        scheduled = undefined;
+        latestArgs = undefined;
+        last = now;
+        fn(...args);
+      } else {
+        latestArgs = args;
+        if (!scheduled) {
+          scheduled = setTimeout(() => {
+            last = Date.now();
+            scheduled = undefined;
+            const a = latestArgs!;
+            latestArgs = undefined;
+            fn(...a);
+          }, remaining);
+        }
+      }
+    }) as T,
+    cancel: () => {
+      clearTimeout(scheduled);
+      scheduled = undefined;
+      latestArgs = undefined;
+    },
+  };
+}
